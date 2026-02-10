@@ -1,0 +1,6 @@
+,npcr,uaci,enc_ms,security,npcr_rank,uaci_rank,speed_rank
+AES-128,99.58,33.42,12.0,Medium,5.0,5.0,3.0
+AES-256,99.6,33.46,15.0,High,4.0,3.0,4.0
+Chaos-based,99.62,33.48,8.0,Medium,1.0,2.0,2.0
+DNA-AES,99.61,33.45,25.0,High,3.0,4.0,5.0
+Our System (3-Layer),99.6103,33.6795,6.5987,Very High,2.0,1.0,1.0

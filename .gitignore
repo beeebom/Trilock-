@@ -50,11 +50,23 @@ Thumbs.db
 temp_video.mp4
 *.log
 
-# Large video files (optional - you might want to include these)
-# *.mp4
-# *.avi
-# *.mov
+# Large/binary assets (avoid pushing big artifacts)
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+*.gif
+*.pdf
+*.docx
 
 # Model files (optional - you might want to include these)
 # *.pb
 # *.pbtxt
+
+# Generated outputs
+outputs/images/
+outputs/reports/
+
+# Local showcase / submission assets
+portfolio/

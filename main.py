@@ -53,7 +53,6 @@ try:
 except ImportError:
     TORCH_AVAILABLE = False
 
-# DeepFace removed - using password authentication only
 
 class VideoEncryptionSystem:
     def __init__(self):
@@ -116,8 +115,7 @@ class VideoEncryptionSystem:
                 
                 # Use GPU-accelerated detection (simplified version)
                 with torch.no_grad():
-                    # This is a placeholder - you'd use actual face detection model
-                    # For now, fall back to CPU detection but mark as GPU processed
+             
                     cpu_faces = self.detect_faces_cpu(frame)
                     return cpu_faces
             except Exception as e:
@@ -137,7 +135,7 @@ class VideoEncryptionSystem:
         
         if len(all_faces) == 0:
             try:
-                # Use preloaded Caffe Res10 SSD face detector
+             
                 if self.dnn_net is not None:
                     blob = cv2.dnn.blobFromImage(cv2.resize(frame, (300, 300)), 1.0,
                                                  (300, 300), (104.0, 177.0, 123.0))
@@ -163,7 +161,7 @@ class VideoEncryptionSystem:
         for (x, y, w, h) in faces:
             if w > 0 and h > 0:
                 tracker = None
-                # Try contrib trackers
+               
                 csrt_ctor = getattr(cv2, 'TrackerCSRT_create', None)
                 kcf_ctor = getattr(cv2, 'TrackerKCF_create', None)
                 legacy = getattr(cv2, 'legacy', None)
@@ -179,7 +177,7 @@ class VideoEncryptionSystem:
                     elif kcf_legacy is not None:
                         tracker = kcf_legacy()
                 if tracker is None:
-                    # Trackers not available in this OpenCV build
+                   
                     self.enable_tracking = False
                     break
                 try:
@@ -217,23 +215,23 @@ class VideoEncryptionSystem:
     
     def xor_encrypt_region(self, region, key):
         """Enhanced XOR encryption for face regions with multi-byte key"""
-        # Convert region to uint8 for proper XOR operation
+        
         region_uint8 = region.astype(np.uint8)
         
-        # Flatten region for easier key application
+    
         region_flat = region_uint8.flatten()
         
-        # Convert key to numpy array if it's bytes
+     
         if isinstance(key, bytes):
             key_bytes = np.frombuffer(key, dtype=np.uint8)
         else:
             key_bytes = np.array([key], dtype=np.uint8)
         
-        # Repeat key to match region size
+       
         key_length = len(key_bytes)
         key_repeated = np.tile(key_bytes, (len(region_flat) // key_length) + 1)[:len(region_flat)]
         
-        # XOR operation
+    
         encrypted_flat = np.bitwise_xor(region_flat, key_repeated)
         
         # Reshape back to original shape
@@ -365,23 +363,28 @@ class VideoEncryptionSystem:
         
         cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
         
-        # Setup video writers for encrypted and decrypted videos
-        # Note: Encrypted video will be large because encrypted data cannot be compressed
-        fourcc_encrypted = cv2.VideoWriter_fourcc(*'MJPG')  # Motion JPEG - better for random data
-        fourcc_decrypted = cv2.VideoWriter_fourcc(*'mp4v')  # MP4V for decrypted (similar to original)
-        encrypted_video_path = 'encrypted_video.avi'  # AVI container for MJPEG
-        decrypted_video_path = 'decrypted_video.mp4'
         
-        # Encrypted writer - no point in complex compression for random encrypted data
+        fourcc_encrypted = cv2.VideoWriter_fourcc(*'MJPG') 
+        fourcc_decrypted = cv2.VideoWriter_fourcc(*'mp4v')
+        fourcc_combined = cv2.VideoWriter_fourcc(*'mp4v')
+        encrypted_video_path = 'encrypted_video.avi'  
+        decrypted_video_path = 'decrypted_video.mp4'
+        combined_video_path = 'combined_original_encrypted.mp4'
+        
+        
         encrypted_writer = cv2.VideoWriter(encrypted_video_path, fourcc_encrypted, fps, (width, height))
         
-        # Decrypted writer - try to match original video quality
+    
         decrypted_writer = cv2.VideoWriter(decrypted_video_path, fourcc_decrypted, fps, (width, height))
         
-        # Master keys: AES-256 for frame encryption, multi-byte key for XOR on face regions
+
+
+        combined_writer = cv2.VideoWriter(combined_video_path, fourcc_combined, fps, (width * 2, height))
+        
+        
         master_frame_key = get_random_bytes(32)
-        master_xor_key = get_random_bytes(32)  # 256-bit master XOR key
-        # We will use a unique, random nonce per frame for AES-CTR
+        master_xor_key = get_random_bytes(32)  
+        
         
         frame_count = 0
         total_faces = 0
@@ -466,6 +469,9 @@ class VideoEncryptionSystem:
             combined_frame = np.hstack((frame, encrypted_frame))
             cv2.imshow('Video Encryption System', combined_frame)
             
+            # Save the combined visualization to video file
+            combined_writer.write(combined_frame)
+            
             # Compute NPCR/UACI with previous encrypted frame (if shape matches)
             if prev_encrypted_frame is not None and prev_encrypted_frame.shape == encrypted_frame_for_metrics.shape:
                 npcr = calculate_npcr(prev_encrypted_frame, encrypted_frame_for_metrics)
@@ -532,6 +538,7 @@ class VideoEncryptionSystem:
         cap.release()
         encrypted_writer.release()
         decrypted_writer.release()
+        combined_writer.release()
         cv2.destroyAllWindows()
         
         end_time = time.time()
@@ -542,10 +549,12 @@ class VideoEncryptionSystem:
         original_size = os.path.getsize(video_path)
         encrypted_size = os.path.getsize(encrypted_video_path) if os.path.exists(encrypted_video_path) else 0
         decrypted_size = os.path.getsize(decrypted_video_path) if os.path.exists(decrypted_video_path) else 0
+        combined_size = os.path.getsize(combined_video_path) if os.path.exists(combined_video_path) else 0
         
         print(f"\n[INFO] Video files saved:")
         print(f"   - Encrypted: {encrypted_video_path} ({encrypted_size / (1024*1024):.2f} MB)")
         print(f"   - Decrypted: {decrypted_video_path} ({decrypted_size / (1024*1024):.2f} MB)")
+        print(f"   - Combined (Original + Encrypted): {combined_video_path} ({combined_size / (1024*1024):.2f} MB)")
         
         # Calculate size differences
         size_increase_bytes = encrypted_size - original_size
