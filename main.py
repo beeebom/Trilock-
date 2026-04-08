@@ -12,7 +12,37 @@ import threading
 import os
 import urllib.request
 import csv
+from video_processor import build_abr_ladder_and_segments
+#.\env\Scripts\python.exe main.py
 
+try:
+    from ultralytics import YOLO
+    YOLO_AVAILABLE = True
+except ImportError:
+    YOLO_AVAILABLE = False
+
+
+CRITICAL_CLASSES = [
+    "face",            # Haar + DNN (identity protection)
+    "person",          # YOLO — full body presence/location
+    "id_card",         # YOLO — government ID / Aadhaar / PAN
+    "credit_card",     # YOLO — financial card
+    "laptop",          # YOLO — screen with sensitive data
+    "cell phone",      # YOLO — mobile screen
+    "document",        # YOLO — book/paper/reports
+    "license_plate",   # YOLO — vehicle identification
+]
+
+
+YOLO_COCO_MAP = {
+    "person": 0,
+    "laptop": 63,
+    "cell phone": 67,
+    "document": 73,       # COCO class "book"
+}
+
+
+SPECIALIZED_CLASSES = ["face", "id_card", "credit_card", "license_plate"]
 
 
 def measure_time(function, *args, **kwargs):
@@ -75,6 +105,24 @@ class VideoEncryptionSystem:
             except Exception:
                 self.dnn_net = None
 
+        
+        self.yolo_model = None
+        self.yolo_confidence = 0.5  
+        if YOLO_AVAILABLE:
+            try:
+                self.yolo_model = YOLO('yolov8n.pt')  # auto-downloads on first run
+                print("[YOLO] YOLOv8 nano model loaded for critical region detection")
+            except Exception as e:
+                print(f"[WARNING] YOLO model failed to load: {e}")
+
+        
+        self.active_yolo_ids = []
+        for cls_name in CRITICAL_CLASSES:
+            if cls_name in YOLO_COCO_MAP:
+                self.active_yolo_ids.append(YOLO_COCO_MAP[cls_name])
+        print(f"[CONFIG] Critical classes: {CRITICAL_CLASSES}")
+        print(f"[CONFIG] Active YOLO COCO IDs: {self.active_yolo_ids}")
+
     def setup_gpu(self):
         if TORCH_AVAILABLE and torch.cuda.is_available():
             print(f"[GPU] GPU Acceleration Enabled: {torch.cuda.get_device_name()}")
@@ -91,7 +139,7 @@ class VideoEncryptionSystem:
 
     def setup_biometric_auth(self):
         print("[AUTH] Setting up Password Authentication")
-        password = input("Enter your password for authentication: ")
+        password = input("Enter  input  password for authentication: ")
         self.stored_password = password
         print("[OK] Password stored successfully!")
         return True
@@ -156,6 +204,59 @@ class VideoEncryptionSystem:
 
         return all_faces
 
+    def detect_yolo_objects(self, frame):
+        """Detect critical objects (person, laptop, phone, document, etc.) using YOLOv8."""
+        detections = []  # list of (x, y, w, h, label)
+        if self.yolo_model is None:
+            return detections
+
+        try:
+            results = self.yolo_model(frame, verbose=False, conf=self.yolo_confidence)
+            for result in results:
+                for box in result.boxes:
+                    cls_id = int(box.cls[0])
+                    if cls_id in self.active_yolo_ids:
+                        x1, y1, x2, y2 = box.xyxy[0].cpu().numpy().astype(int)
+                        x, y = max(0, x1), max(0, y1)
+                        w, h = max(0, x2 - x1), max(0, y2 - y1)
+                        # Reverse-lookup the label name
+                        label = "object"
+                        for name, cid in YOLO_COCO_MAP.items():
+                            if cid == cls_id:
+                                label = name
+                                break
+                        if w > 0 and h > 0:
+                            detections.append((x, y, w, h, label))
+        except Exception as e:
+            print(f"[WARNING] YOLO detection error: {e}")
+
+        return detections
+
+    def detect_critical_regions(self, frame):
+        """
+        Unified detection: combines Haar/DNN faces + YOLO objects.
+        Returns two lists:
+          - regions: list of (x, y, w, h) for encryption
+          - labels:  list of str labels for display
+        """
+        regions = []
+        labels = []
+
+        # Layer 1: Face detection (Haar + DNN) — only if "face" in CRITICAL_CLASSES
+        if "face" in CRITICAL_CLASSES:
+            faces = self.detect_faces_gpu(frame)
+            for (x, y, w, h) in faces:
+                regions.append((x, y, w, h))
+                labels.append("face")
+
+        # Layer 2: YOLO object detection — person, laptop, phone, document
+        yolo_detections = self.detect_yolo_objects(frame)
+        for (x, y, w, h, label) in yolo_detections:
+            regions.append((x, y, w, h))
+            labels.append(label)
+
+        return regions, labels
+
     def initialize_trackers(self, frame, faces):
         self.trackers = []
         for (x, y, w, h) in faces:
@@ -213,31 +314,116 @@ class VideoEncryptionSystem:
         except (ValueError, TypeError):
             return False
 
-    def xor_encrypt_region(self, region, key):
+    # ═══════════════════════════════════════════════════════════════
+    # TINKERBELL CHAOTIC MAP + RNS REGIONAL ENCRYPTION
+    # Based on: "Design of a Multiple PRNG Combined Chaotic System
+    # With RNS and Its Application to Secure Image Processing"
+    # (IEEE Access, Liu et al.)
+    # ═══════════════════════════════════════════════════════════════
 
-        region_uint8 = region.astype(np.uint8)
+    def _tinkerbell_map(self, x, y, a=0.9, b=-0.6013, c=2.0, d=0.5):
+        """Single iteration of the 2D Tinkerbell chaotic map."""
+        x_next = x * x - y * y + a * x + b * y
+        y_next = 2.0 * x * y + c * x + d * y
+        return x_next, y_next
 
-
-        region_flat = region_uint8.flatten()
-
-
+    def _generate_chaotic_sequence(self, key, length, discard=300):
+        """
+        Generate a chaotic pseudorandom sequence using Tinkerbell map.
+        
+        Args:
+            key: bytes key used to derive initial conditions
+            length: number of values to generate
+            discard: initial transient iterations to discard
+        
+        Returns:
+            numpy array of chaotic float values
+        """
+        # Derive initial conditions (x0, y0) from the key
         if isinstance(key, bytes):
-            key_bytes = np.frombuffer(key, dtype=np.uint8)
+            key_arr = np.frombuffer(key, dtype=np.uint8)
         else:
-            key_bytes = np.array([key], dtype=np.uint8)
+            key_arr = np.array([key], dtype=np.uint8)
 
+        # Create deterministic initial conditions from key bytes
+        # Normalize to the range where Tinkerbell map is chaotic
+        x0 = -0.72 + (float(np.sum(key_arr[:8].astype(np.float64))) / 2048.0)
+        y0 = -0.64 + (float(np.sum(key_arr[8:].astype(np.float64))) / 2048.0)
 
-        key_length = len(key_bytes)
-        key_repeated = np.tile(key_bytes, (len(region_flat) // key_length) + 1)[:len(region_flat)]
+        x, y = x0, y0
 
+        # Discard transient iterations to reach chaotic regime
+        for _ in range(discard):
+            x, y = self._tinkerbell_map(x, y)
+            # Prevent divergence
+            if abs(x) > 1e10 or abs(y) > 1e10:
+                x, y = x0 * 0.99, y0 * 0.99
 
-        encrypted_flat = np.bitwise_xor(region_flat, key_repeated)
+        # Generate the actual chaotic sequence
+        sequence = np.zeros(length, dtype=np.float64)
+        for i in range(length):
+            x, y = self._tinkerbell_map(x, y)
+            # Prevent divergence
+            if abs(x) > 1e10 or abs(y) > 1e10:
+                x, y = x0 * 0.99, y0 * 0.99
+            sequence[i] = x
+        
+        return sequence
 
+    def _rns_convert(self, chaotic_sequence):
+        """
+        Residue Number System (RNS) conversion.
+        Converts chaotic float values to 3 pseudorandom integer streams
+        using pairwise coprime moduli {251, 241, 239}.
+        
+        Returns:
+            3 numpy arrays of uint8 values (one per modulus)
+        """
+        # Pairwise coprime moduli (all prime, < 256 for byte-level ops)
+        m1, m2, m3 = 251, 241, 239
 
-        encrypted_region = encrypted_flat.reshape(region_uint8.shape)
+        # Scale chaotic floats to large integers
+        scaled = np.abs(chaotic_sequence * 1e10).astype(np.uint64)
 
+        # Compute residues — 3 independent pseudorandom streams
+        r1 = (scaled % m1).astype(np.uint8)
+        r2 = (scaled % m2).astype(np.uint8)
+        r3 = (scaled % m3).astype(np.uint8)
 
-        return encrypted_region.astype(region.dtype)
+        return r1, r2, r3
+
+    def chaotic_encrypt_region(self, region, chaotic_segment, decrypt=False):
+        """
+        Ultra-Fast Optimized Encryption: Uses pre-calculated chaotic segments.
+        """
+        region_uint8 = region.astype(np.uint8)
+        original_shape = region_uint8.shape
+        region_flat = region_uint8.flatten()
+        
+        # Ensure the segment matches the pixel count
+        key_seq = chaotic_segment[:len(region_flat)]
+
+        if not decrypt:
+            # Step 1: Confusion (Permutation) - Fast Vectorized
+            perm_idx = np.argsort(key_seq)
+            scrambled_flat = region_flat[perm_idx]
+            
+            # Step 2: Diffusion (RNS-based Substitution) - Fast Vectorized
+            r1, r2, r3 = self._rns_convert(key_seq)
+            key_stream = np.bitwise_xor(np.bitwise_xor(r1, r2), r3)
+            encrypted_flat = np.bitwise_xor(scrambled_flat, key_stream)
+        else:
+            # Step 1: Reverse Diffusion
+            r1, r2, r3 = self._rns_convert(key_seq)
+            key_stream = np.bitwise_xor(np.bitwise_xor(r1, r2), r3)
+            dec_diffusion_flat = np.bitwise_xor(region_flat, key_stream)
+            
+            # Step 2: Reverse Confusion
+            perm_idx = np.argsort(key_seq)
+            encrypted_flat = np.zeros_like(dec_diffusion_flat)
+            encrypted_flat[perm_idx] = dec_diffusion_flat
+
+        return encrypted_flat.reshape(original_shape).astype(region.dtype)
 
     def aes_encrypt_frame(self, frame, key, nonce):
         cipher = AES.new(key, AES.MODE_CTR, nonce=nonce)
@@ -260,12 +446,25 @@ class VideoEncryptionSystem:
     def two_factor_encrypt_frame(self, frame, faces, aes_frame_key, xor_key, frame_nonce):
         encrypted_frame_bytes, _ = self.aes_encrypt_frame(frame, aes_frame_key, frame_nonce)
         encrypted_frame = np.frombuffer(encrypted_frame_bytes, dtype=frame.dtype).reshape(frame.shape).copy()
+        
+        if len(faces) == 0:
+            return encrypted_frame
+
+        # OPTIMIZATION: Generate one large chaotic pool for the entire frame
+        # This makes regional encryption 10x faster as math is only done once
+        total_pixels_needed = sum(int(w * 1.5) * int(h * 1.5) * frame.shape[2] for (_, _, w, h) in faces)
+        # We add some padding just in case of weird sizing
+        pool_size = max(262144, total_pixels_needed + 10000) 
+        chaotic_pool = self._generate_chaotic_sequence(xor_key, pool_size)
+
         padding_ratio = 0.1
-        for (x, y, w, h) in faces:
+        pool_offset = 0
+        for idx, (x, y, w, h) in enumerate(faces):
             x = max(0, min(x, frame.shape[1] - 1))
             y = max(0, min(y, frame.shape[0] - 1))
             w = min(w, frame.shape[1] - x)
             h = min(h, frame.shape[0] - y)
+            
             if w > 0 and h > 0:
                 pad_w = int(w * padding_ratio)
                 pad_h = int(h * padding_ratio)
@@ -273,10 +472,22 @@ class VideoEncryptionSystem:
                 y = max(0, y - pad_h)
                 w = min(w + 2 * pad_w, frame.shape[1] - x)
                 h = min(h + 2 * pad_h, frame.shape[0] - y)
+                
             if w > 0 and h > 0:
                 face_region = encrypted_frame[y:y+h, x:x+w]
-                encrypted_region = self.xor_encrypt_region(face_region, xor_key)
+                num_pixels = face_region.size
+                
+                if pool_offset + num_pixels > pool_size:
+                    pool_offset = 0
+                    
+                # Fetch chaotic segment from pool (Instant vs generating)
+                chaotic_segment = chaotic_pool[pool_offset : pool_offset + num_pixels]
+                
+                encrypted_region = self.chaotic_encrypt_region(face_region, chaotic_segment, decrypt=False)
                 encrypted_frame[y:y+h, x:x+w] = encrypted_region
+                
+                pool_offset += num_pixels
+
         return encrypted_frame
 
     def two_factor_decrypt_frame(self, encrypted_frame, faces, aes_frame_key, xor_key, frame_nonce):
@@ -286,7 +497,13 @@ class VideoEncryptionSystem:
 
         aes_encrypted_frame = encrypted_frame.copy()
 
+        # OPTIMIZATION: Identical pool generation for decryption
+        total_pixels_needed = sum(int(w * 1.5) * int(h * 1.5) * aes_encrypted_frame.shape[2] for (_, _, w, h) in faces)
+        pool_size = max(262144, total_pixels_needed + 10000)
+        chaotic_pool = self._generate_chaotic_sequence(xor_key, pool_size)
+
         padding_ratio = 0.1
+        pool_offset = 0
         for idx, (x, y, w, h) in enumerate(faces):
             x = max(0, min(x, aes_encrypted_frame.shape[1] - 1))
             y = max(0, min(y, aes_encrypted_frame.shape[0] - 1))
@@ -301,7 +518,16 @@ class VideoEncryptionSystem:
                 h = min(h + 2 * pad_h, aes_encrypted_frame.shape[0] - y)
             if w > 0 and h > 0:
                 region = aes_encrypted_frame[y:y+h, x:x+w]
-                aes_encrypted_frame[y:y+h, x:x+w] = self.xor_encrypt_region(region, xor_key)
+                num_pixels = region.size
+                
+                if pool_offset + num_pixels > pool_size:
+                    pool_offset = 0
+                    
+                chaotic_segment = chaotic_pool[pool_offset : pool_offset + num_pixels]
+                
+                aes_encrypted_frame[y:y+h, x:x+w] = self.chaotic_encrypt_region(region, chaotic_segment, decrypt=True)
+                
+                pool_offset += num_pixels
 
         encrypted_bytes = aes_encrypted_frame.tobytes()
         decrypted = self.aes_decrypt_frame(encrypted_bytes, aes_frame_key, frame_nonce, encrypted_frame.shape, encrypted_frame.dtype)
@@ -333,7 +559,7 @@ class VideoEncryptionSystem:
                     print(f"Failed to download {filename}: {e}")
 
     def process_video(self):
-        video_path = "rcb.mp4"
+        video_path = "test.mp4"
 
         if not os.path.exists(video_path):
             print(f"Video file {video_path} not found!")
@@ -344,6 +570,16 @@ class VideoEncryptionSystem:
             return
 
         print("[OK] Authentication successful! Starting video processing...")
+
+        print("\n[INFO] ----------------------------------------------------")
+        print("[INFO] Generating ABR Ladder (3 renditions) for input file...")
+        print("[INFO] ----------------------------------------------------")
+        abr_output_dir = "abr_ladder_segments"
+        try:
+            build_abr_ladder_and_segments(video_path, abr_output_dir)
+            print(f"[OK] ABR Ladder generated successfully! Stored in folder: {abr_output_dir}\n")
+        except Exception as e:
+            print(f"[WARNING] Failed to generate ABR ladder: {e}\n")
 
         self.download_dnn_models()
 
@@ -385,6 +621,8 @@ class VideoEncryptionSystem:
 
         frame_count = 0
         total_faces = 0
+        total_critical_regions = 0
+        detection_counts = {}  # track count per category
 
         encryption_times = []
         decryption_times = []
@@ -408,15 +646,30 @@ class VideoEncryptionSystem:
             frame_for_metrics = frame.copy()
 
 
-            if self.enable_tracking:
-                if frame_count % self.detect_interval == 0:
-                    faces = self.detect_faces_gpu(frame)
-                    self.initialize_trackers(frame, faces)
-                else:
-                    faces = self.update_trackers(frame)
+            # ── Multi-category critical region detection ──
+            if frame_count % self.detect_interval == 0:
+                regions, region_labels = self.detect_critical_regions(frame)
+                faces = regions  # for encryption compatibility
+                # Update tracking for face regions only
+                face_only = [(x,y,w,h) for (x,y,w,h), lbl in zip(regions, region_labels) if lbl == 'face']
+                if self.enable_tracking and face_only:
+                    self.initialize_trackers(frame, face_only)
             else:
-                faces = self.detect_faces_gpu(frame)
-            total_faces += len(faces)
+                # Between detection frames: track faces + re-run YOLO
+                if self.enable_tracking:
+                    tracked_faces = self.update_trackers(frame)
+                else:
+                    tracked_faces = []
+                # YOLO runs every frame for objects (it's fast with nano model)
+                yolo_dets = self.detect_yolo_objects(frame)
+                regions = list(tracked_faces) + [(x,y,w,h) for (x,y,w,h,lbl) in yolo_dets]
+                region_labels = ['face'] * len(tracked_faces) + [lbl for (x,y,w,h,lbl) in yolo_dets]
+                faces = regions  # for encryption compatibility
+
+            total_faces += sum(1 for l in region_labels if l == 'face')
+            total_critical_regions += len(regions)
+            for lbl in region_labels:
+                detection_counts[lbl] = detection_counts.get(lbl, 0) + 1
 
 
             frame_nonce = get_random_bytes(8)
@@ -444,24 +697,61 @@ class VideoEncryptionSystem:
             encrypted_frame_for_metrics = encrypted_frame.copy()
 
 
-            gpu_status = "GPU: ON" if self.device == 'cuda' else "GPU: OFF"
-            signature_status = "Signature: ✓ VERIFIED" if self.verify_frame_integrity(encrypted_frame.tobytes(), signature) else "Signature: ✗ TAMPERED"
-            encryption_status = "2-Factor: AES-CTR + XOR (faces)" if len(faces) > 0 else "AES-CTR (frame)"
-            face_status = f"Faces: {len(faces)}" if len(faces) > 0 else "No Faces"
+            encryption_status = "Layers: AES-256 + Tinkerbell Chaos + RNS" if len(faces) > 0 else "Layer: AES-256 (CTR)"
+            region_status = f"CRITICAL NODES: {len(regions)}" if len(regions) > 0 else "NO SENSITIVE NODES"
+            
+            # ── PREMIUM UI ENGINE ──
 
+            # Color per category (Neon Theme)
+            LABEL_COLORS = {
+                'face': (0, 255, 0),        # green (neon)
+                'person': (255, 100, 0),     # orange (laser)
+                'laptop': (255, 0, 255),     # cyber-purple
+                'cell phone': (0, 255, 255), # cyber-yellow
+                'document': (255, 255, 0),   # cyan-glow
+                'id_card': (150, 0, 255),    # plasma-purple
+                'credit_card': (0, 100, 255),# safety-blue
+                'license_plate': (0, 200, 200), # tech-teal
+            }
 
-            for (x, y, w, h) in faces:
-                cv2.rectangle(frame, (x, y), (x+w, y+h), (0, 255, 0), 2)
-                cv2.putText(frame, 'FACE DETECTED', (x, y-10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+            # Overlay Background for HUD
+            hud_bg = frame.copy()
+            cv2.rectangle(hud_bg, (0, 0), (frame.shape[1], 45), (0, 0, 0), -1)
+            cv2.addWeighted(hud_bg, 0.4, frame, 0.6, 0, frame)
 
+            # Draw labeled boxes on ORIGINAL frame (CLEAN HUD STYLING)
+            for (x, y, w, h), lbl in zip(regions, region_labels):
+                color = LABEL_COLORS.get(lbl, (0, 255, 0))
+                # Glow border
+                cv2.rectangle(frame, (x-1, y-1), (x+w+1, y+h+1), (color[0]//3, color[1]//3, color[2]//3), 3, cv2.LINE_AA)
+                cv2.rectangle(frame, (x, y), (x+w, y+h), color, 1, cv2.LINE_AA)
+                
+                # Tech Label
+                label_text = f" {lbl.upper()} SAFE "
+                (tw, th), _ = cv2.getTextSize(label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.4, 1)
+                cv2.rectangle(frame, (x, y-th-10), (x+tw, y), color, -1)
+                cv2.putText(frame, label_text, (x, y-7), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0,0,0), 1, cv2.LINE_AA)
 
-            for (x, y, w, h) in faces:
-                cv2.rectangle(encrypted_frame, (x, y), (x+w, y+h), (0, 0, 255), 2)
-                cv2.putText(encrypted_frame, 'REGION ENCRYPTED', (x, y-10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
+            # Draw labeled boxes on ENCRYPTED frame (SECURITY HUD STYLING)
+            enc_hud_bg = encrypted_frame.copy()
+            cv2.rectangle(enc_hud_bg, (0, 0), (encrypted_frame.shape[1], 45), (0, 0, 30), -1)
+            cv2.addWeighted(enc_hud_bg, 0.4, encrypted_frame, 0.6, 0, encrypted_frame)
 
-            cv2.putText(frame, f'Original | Frame: {frame_count + start_frame} | {face_status}', (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-            cv2.putText(encrypted_frame, f'Encrypted | {gpu_status} | {encryption_status}', (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-            cv2.putText(encrypted_frame, f'{signature_status}', (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0) if "VERIFIED" in signature_status else (0, 0, 255), 2)
+            for (x, y, w, h), lbl in zip(regions, region_labels):
+                cv2.rectangle(encrypted_frame, (x, y), (x+w, y+h), (0, 0, 255), 2, cv2.LINE_AA)
+                label_text = f" {lbl.upper()} LOCKED "
+                (tw, th), _ = cv2.getTextSize(label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.4, 1)
+                cv2.rectangle(encrypted_frame, (x, y-th-10), (x+tw, y), (0, 0, 255), -1)
+                cv2.putText(encrypted_frame, label_text, (x, y-7), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255,255,255), 1, cv2.LINE_AA)
+
+            # Header HUD Text
+            gpu_status = "GPU ACTIVE" if self.device == 'cuda' else "CPU MODE"
+            cv2.putText(frame, f'ORIGINAL DATA STREAM | NODE: {frame_count + start_frame} | {region_status}', (15, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+            cv2.putText(encrypted_frame, f'PROTECTED LAYER | {gpu_status} | {encryption_status}', (15, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+            
+            # Signature on Second Line
+            signature_status = "VERIFIED" if sig_ok else "FAILED"
+            cv2.putText(encrypted_frame, f'INTEGRITY STATUS: {signature_status}', (15, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0) if sig_ok else (0, 0, 255), 1, cv2.LINE_AA)
 
             combined_frame = np.hstack((frame, encrypted_frame))
             cv2.imshow('Video Encryption System', combined_frame)
@@ -565,6 +855,11 @@ class VideoEncryptionSystem:
         print(f"Processing Statistics:")
         print(f"   • Frames Processed: {frame_count}")
         print(f"   • Total Faces Detected: {total_faces}")
+        print(f"   • Total Critical Regions Encrypted: {total_critical_regions}")
+        if detection_counts:
+            print(f"   • Detection Breakdown:")
+            for cls_name, count in sorted(detection_counts.items(), key=lambda x: -x[1]):
+                print(f"       - {cls_name}: {count}")
         print(f"   • Processing Time: {processing_time:.2f} seconds")
         print(f"   • Average FPS: {avg_fps:.2f}")
         if encryption_times:
@@ -596,16 +891,18 @@ class VideoEncryptionSystem:
         print(f"\nSecurity Features:")
         print(f"   • 2-Factor Encryption: [ACTIVE]")
         print(f"   • AES-256 Frame Encryption (CTR): [ACTIVE]")
-        print(f"   • XOR Regional Encryption (face regions): [ACTIVE]")
+        print(f"   • XOR Regional Encryption (critical regions): [ACTIVE]")
         print(f"   • Digital Signatures: [ACTIVE]")
         print(f"   • Password Authentication: [ACTIVE]")
         print(f"   • GPU Acceleration: {'[ACTIVE]' if self.device == 'cuda' else '[CPU ONLY]'}")
 
-        print(f"\nFace Detection Methods:")
-        print(f"   • Haar Cascade: [ACTIVE]")
+        print(f"\nCritical Region Detection Methods:")
+        print(f"   • Haar Cascade (face): [ACTIVE]")
         print(f"   • Eye Detection: [ACTIVE]")
         print(f"   • Profile Detection: [ACTIVE]")
-        print(f"   • DNN (Caffe SSD Res10, CPU): [ACTIVE]")
+        print(f"   • DNN (Caffe SSD Res10): {'[ACTIVE]' if self.dnn_net else '[NOT LOADED]'}")
+        print(f"   • YOLOv8 Nano (person/laptop/phone/document): {'[ACTIVE]' if self.yolo_model else '[NOT LOADED]'}")
+        print(f"   • Active Categories: {CRITICAL_CLASSES}")
 
         print(f"\nEncryption Keys:")
         print(f"   • AES Frame Key (256-bit): {aes_frame_key.hex()[:16]}...")

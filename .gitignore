@@ -70,3 +70,12 @@ outputs/reports/
 
 # Local showcase / submission assets
 portfolio/
+
+# Added large model and output artifacts to avoid pushing them
+outputs/
+abr_ladder_segments/
+out/
+*.caffemodel
+*.pt
+*.pb
+*.pbtxt
